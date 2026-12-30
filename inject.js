@@ -3,14 +3,26 @@
 // 本脚本随后在源站同源上下文运行，从而绕过 CORS 限制下载 m3u8 分片。
 // 自包含：不依赖主工具页面的 DOM，仅按需从 base 地址加载 mux.js 用于 TS→MP4 转封装。
 //
-// v2.2 能力：
-// - 自动嗅探页面已请求过的 m3u8（performance / fetch / XHR / video 元素）
+// v2.3 能力：
+// - 自动嗅探页面已请求过的 m3u8 / 直链 MP4（performance / fetch / XHR / video 元素 / Content-Type）
+// - 支持直接下载 .mp4 直链，带进度、速度与剩余时间
 // - master playlist 清晰度选择，解析前即显示分片数与时长
 // - 分片级重试与并发调节，速度快照与剩余时间
 // - 支持 #EXT-X-MAP（fMP4，直接拼接输出）与 #EXT-X-BYTERANGE（Range 请求）
 // - 真 AbortController 取消、深浅色自适应、面板位置记忆、单例复用
-(function () {
+//
+// 主工具页以“库模式”加载本文件时（window.__M3U8_INJECT_LIBRARY__ = true），
+// 只导出源码字符串，供“复制跨域代码”把整段注入器内联进剪贴板，
+// 这样目标页面无需能访问工具站（不受 CSP / file:// 限制）。
+(function m3u8InjectorMain() {
     'use strict';
+
+    if (window.__M3U8_INJECT_LIBRARY__) {
+        try {
+            window.__m3u8InjectorSource__ = '(' + m3u8InjectorMain.toString() + ')();';
+        } catch (e) { /* 取不到源码时主页面会回退到外部脚本方式 */ }
+        return;
+    }
 
     var SCRIPT_SRC = (function () {
         try {
@@ -47,8 +59,8 @@
                 downloadFailed: '下载失败', qualityLabel: '清晰度',
                 badKeyLength: 'AES-128 密钥长度异常：',
                 mp4Failed: 'MP4 转封装失败，请改用 TS',
-                detected: '检测到的 m3u8', rescan: '重新扫描',
-                autoFilled: '已自动填入最近请求的 m3u8 地址',
+                detected: '检测到的资源', rescan: '重新扫描',
+                autoFilled: '已自动填入最近检测到的地址',
                 emptyDetected: '暂未检测到，可先播放视频或手动粘贴地址',
                 summarySegments: ' 个分片', summaryDuration: '时长 ',
                 probingHint: '共 ', probeFailed: '地址暂时无法解析：',
@@ -65,7 +77,12 @@
                 pickFailed: '无法选择保存位置：',
                 writing: '写入磁盘...',
                 writeFailed: '写入磁盘失败：',
-                streamUnsupported: '当前环境无法直接写盘，已改为内存缓存'
+                streamUnsupported: '当前环境无法直接写盘，已改为内存缓存',
+                directProbe: '直链视频',
+                directNote: '直链视频将原样直接下载，不做转封装',
+                directDownloading: '下载直链视频...',
+                mp4Badge: 'MP4',
+                m3u8Badge: 'M3U8'
             };
         }
         return {
@@ -83,8 +100,8 @@
             downloadFailed: 'download failed', qualityLabel: 'Quality',
             badKeyLength: 'Unexpected AES-128 key length: ',
             mp4Failed: 'MP4 remux failed, use TS instead',
-            detected: 'm3u8 requests detected', rescan: 'Rescan',
-            autoFilled: 'Filled with the most recent m3u8 request',
+            detected: 'Detected media', rescan: 'Rescan',
+            autoFilled: 'Filled with the most recently detected URL',
             emptyDetected: 'Nothing detected yet — start playback or paste a URL',
             summarySegments: ' segments', summaryDuration: 'duration ',
             probingHint: '', probeFailed: 'Cannot parse this URL yet: ',
@@ -101,7 +118,12 @@
             pickFailed: 'Cannot choose a save location: ',
             writing: 'Writing to disk...',
             writeFailed: 'Disk write failed: ',
-            streamUnsupported: 'Direct disk writing is unavailable here, falling back to memory'
+            streamUnsupported: 'Direct disk writing is unavailable here, falling back to memory',
+            directProbe: 'Direct video',
+            directNote: 'Direct video links are saved as-is, without remuxing',
+            directDownloading: 'Downloading direct video...',
+            mp4Badge: 'MP4',
+            m3u8Badge: 'M3U8'
         };
     })();
 
@@ -272,25 +294,53 @@
             || /[?&](?:format|type|ext)=m3u8(?:&|$)/i.test(text);
     }
 
-    function rememberCandidate(url) {
-        if (!looksLikeM3u8(url)) return;
+    function looksLikeMp4(url) {
+        var text = String(url || '');
+        if (!/^https?:|^\/\//i.test(text)) return false;
+        if (looksLikeM3u8(text)) return false;
+        return /\.mp4(\?|#|$)/i.test(text)
+            || /[?&](?:format|type|ext)=mp4(?:&|$)/i.test(text);
+    }
+
+    function detectCandidateKind(url, forcedKind) {
+        if (forcedKind === 'm3u8' || forcedKind === 'mp4') return forcedKind;
+        if (looksLikeM3u8(url)) return 'm3u8';
+        if (looksLikeMp4(url)) return 'mp4';
+        return '';
+    }
+
+    function isMediaContentType(contentType) {
+        var type = String(contentType || '').toLowerCase();
+        if (!type) return '';
+        // HLS 播放列表常见的 Content-Type（有些站点的地址里完全不含 m3u8 字样）
+        if (/mpegurl|vnd\.apple\.mpegurl|x-mpegurl/.test(type)) return 'm3u8';
+        // 直链视频；排除 text/html 之类误判
+        if (/^(video\/mp4|video\/webm|video\/quicktime)/.test(type)) return 'mp4';
+        return '';
+    }
+
+    function rememberCandidate(url, forcedKind) {
+        var kind = detectCandidateKind(url, forcedKind);
+        if (!kind) return;
         var absolute;
         try {
             absolute = new URL(url, location.href).href;
         } catch (e) {
             return;
         }
-        var existing = state.candidates.indexOf(absolute);
-        if (existing !== -1) {
-            state.candidates.splice(existing, 1);
+        for (var i = 0; i < state.candidates.length; i++) {
+            if (state.candidates[i].url === absolute) {
+                state.candidates.splice(i, 1);
+                break;
+            }
         }
-        state.candidates.unshift(absolute);
+        state.candidates.unshift({ url: absolute, kind: kind });
         if (state.candidates.length > 12) state.candidates.length = 12;
         renderCandidates();
         maybeAutoFill();
     }
 
-    function scanPageForM3u8() {
+    function scanPageForMedia() {
         try {
             if (window.performance && performance.getEntriesByType) {
                 performance.getEntriesByType('resource').forEach(function (entry) {
@@ -299,11 +349,30 @@
             }
         } catch (e) { /* ignore */ }
         try {
-            var nodes = document.querySelectorAll('video, video source, source');
+            var nodes = document.querySelectorAll('video, video source, source, audio, audio source');
             for (var i = 0; i < nodes.length; i++) {
                 var node = nodes[i];
                 if (node.currentSrc) rememberCandidate(node.currentSrc);
                 if (node.src) rememberCandidate(node.src);
+            }
+        } catch (e) { /* ignore */ }
+    }
+
+    // 记录 XHR 响应类型：有些播放列表地址不含 "m3u8"，只能靠 Content-Type / 正文首行判断。
+    function inspectXhrResponse(xhr, url) {
+        try {
+            var contentType = xhr.getResponseHeader && xhr.getResponseHeader('content-type');
+            var kind = isMediaContentType(contentType);
+            if (kind) {
+                rememberCandidate(url, kind);
+                return;
+            }
+            // Content-Type 不标准时，尝试读取文本正文看是否以 #EXTM3U 开头。
+            if (xhr.responseType === '' || xhr.responseType === 'text') {
+                var text = xhr.responseText;
+                if (typeof text === 'string' && /^\uFEFF?#EXTM3U/.test(text.slice(0, 16))) {
+                    rememberCandidate(url, 'm3u8');
+                }
             }
         } catch (e) { /* ignore */ }
     }
@@ -313,14 +382,30 @@
             var originalFetch = window.fetch;
             if (typeof originalFetch === 'function' && !originalFetch.__m3u8Hooked__) {
                 var wrapped = function (input, init) {
+                    var target = '';
+                    var internal = !!(init && init.__m3u8Internal);
                     try {
                         // 忽略注入面板自己发起的请求，避免把内部分片/清晰度地址当成页面候选
-                        if (!(init && init.__m3u8Internal)) {
-                            var target = typeof input === 'string' ? input : (input && input.url);
+                        if (!internal) {
+                            target = typeof input === 'string' ? input : (input && input.url) || '';
                             rememberCandidate(target);
                         }
                     } catch (e) { /* ignore */ }
-                    return originalFetch.apply(this, arguments);
+                    var promise = originalFetch.apply(this, arguments);
+                    try {
+                        if (!internal && target && promise && typeof promise.then === 'function') {
+                            promise.then(function (response) {
+                                try {
+                                    var contentType = response && response.headers && response.headers.get
+                                        ? response.headers.get('content-type')
+                                        : '';
+                                    var kind = isMediaContentType(contentType);
+                                    if (kind) rememberCandidate(target, kind);
+                                } catch (e) { /* ignore */ }
+                            }, function () { /* 请求失败无需处理 */ });
+                        }
+                    } catch (e) { /* ignore */ }
+                    return promise;
                 };
                 wrapped.__m3u8Hooked__ = true;
                 window.fetch = wrapped;
@@ -332,7 +417,18 @@
             if (XHR && XHR.prototype && !XHR.prototype.__m3u8Hooked__) {
                 var originalOpen = XHR.prototype.open;
                 XHR.prototype.open = function (method, url) {
-                    try { rememberCandidate(url); } catch (e) { /* ignore */ }
+                    var target = '';
+                    try {
+                        target = url;
+                        rememberCandidate(url);
+                        if (!this.__m3u8Inspected__) {
+                            this.__m3u8Inspected__ = true;
+                            var self = this;
+                            this.addEventListener('load', function () {
+                                inspectXhrResponse(self, target);
+                            });
+                        }
+                    } catch (e) { /* ignore */ }
                     return originalOpen.apply(this, arguments);
                 };
                 XHR.prototype.__m3u8Hooked__ = true;
@@ -682,8 +778,20 @@
     }
 
     // ---------- MP4 转封装（mux.js） ----------
+    function muxReady() {
+        return !!(window.muxjs && window.muxjs.mp4 && window.muxjs.mp4.Transmuxer);
+    }
+
     function loadMux() {
-        if (window.muxjs && window.muxjs.mp4 && window.muxjs.mp4.Transmuxer) return Promise.resolve(window.muxjs);
+        if (muxReady()) return Promise.resolve(window.muxjs);
+        // 自包含注入：mux.js 源码随注入代码一起带入，目标页面无需能访问工具站。
+        var inlineSource = typeof window.__M3U8_MUX_SOURCE__ === 'string' ? window.__M3U8_MUX_SOURCE__ : '';
+        if (inlineSource) {
+            try {
+                (0, eval)(inlineSource);
+                if (muxReady()) return Promise.resolve(window.muxjs);
+            } catch (e) { /* 被 CSP 拦截等情况，继续尝试脚本加载 */ }
+        }
         return new Promise(function (resolve, reject) {
             var settled = false;
             var timer = setTimeout(function () {
@@ -701,7 +809,7 @@
             var script = document.createElement('script');
             script.src = BASE + 'vendor/mux.min.js?v=202611140001';
             script.onload = function () {
-                if (window.muxjs && window.muxjs.mp4 && window.muxjs.mp4.Transmuxer) finish();
+                if (muxReady()) finish();
                 else finish(new Error(TEXT.muxLoad));
             };
             script.onerror = function () { finish(new Error(TEXT.muxLoadHint)); };
@@ -1212,6 +1320,9 @@
         refs.start = panel.querySelector('.m3u8-inject-start');
         refs.fmtTs = panel.querySelector('.m3u8-inject-fmt-ts');
         refs.fmtMp4 = panel.querySelector('.m3u8-inject-fmt-mp4');
+        refs.formatRow = refs.fmtTs && refs.fmtTs.parentNode && refs.fmtTs.parentNode.parentNode
+            ? refs.fmtTs.parentNode.parentNode
+            : null;
         refs.streamRow = panel.querySelector('.m3u8-inject-stream-row');
         refs.stream = panel.querySelector('.m3u8-inject-stream');
 
@@ -1268,7 +1379,7 @@
             refreshVariantSummary();
         });
         panel.querySelector('.m3u8-inject-rescan').addEventListener('click', function () {
-            scanPageForM3u8();
+            scanPageForMedia();
             renderCandidates();
         });
 
@@ -1281,7 +1392,7 @@
             state.autoFilled = true;
         }
 
-        scanPageForM3u8();
+        scanPageForMedia();
         renderCandidates();
         maybeAutoFill(true);
         syncFilenamePlaceholder();
@@ -1410,14 +1521,19 @@
             refs.chips.appendChild(empty);
             return;
         }
-        state.candidates.slice(0, 6).forEach(function (url) {
+        state.candidates.slice(0, 6).forEach(function (candidate) {
+            var url = candidate.url;
             var chip = document.createElement('button');
             chip.type = 'button';
             chip.className = 'm3u8-inject-chip' + (refs.url && refs.url.value.trim() === url ? ' on' : '');
             chip.title = url;
+            var badge = document.createElement('span');
+            badge.className = 'n';
+            badge.textContent = candidate.kind === 'mp4' ? TEXT.mp4Badge : TEXT.m3u8Badge;
+            chip.appendChild(badge);
             var label = document.createElement('span');
             label.className = 'p';
-            label.textContent = shortUrl(url, 46);
+            label.textContent = shortUrl(url, 42);
             chip.appendChild(label);
             chip.addEventListener('click', function () {
                 refs.url.value = url;
@@ -1437,7 +1553,7 @@
         if (!state.candidates.length) return;
         if (state.autoFilled && !force) return;
         state.autoFilled = true;
-        refs.url.value = state.candidates[0];
+        refs.url.value = state.candidates[0].url;
         syncFilenamePlaceholder();
         setStatus(TEXT.autoFilled);
         scheduleProbe(true);
@@ -1450,6 +1566,7 @@
         state.selectedVariantUrl = '';
         if (!state.refs.qualityRow) return;
         state.refs.qualityRow.hidden = true;
+        if (state.refs.formatRow) state.refs.formatRow.hidden = false;
         state.refs.quality.innerHTML = '';
         state.refs.fmtTs.classList.remove('off');
         setNote('');
@@ -1520,6 +1637,37 @@
         state.probeTimer = setTimeout(function () { probePlaylist(); }, immediate ? 0 : 600);
     }
 
+    // 直链视频（.mp4 等）：不做播放列表解析，只探测大小，便于界面提前展示。
+    async function probeDirectMedia(url, controller) {
+        state.variants = [];
+        state.selectedVariantUrl = '';
+        state.playlist = null;
+        if (state.refs.qualityRow) state.refs.qualityRow.hidden = true;
+        if (state.refs.formatRow) state.refs.formatRow.hidden = true;
+        setNote(TEXT.directNote);
+        setStatus(TEXT.probing);
+        try {
+            var response = await fetch(url, { method: 'HEAD', credentials: 'include', signal: controller.signal });
+            if (controller.signal.aborted) return;
+            if (response.ok) {
+                var total = Number(response.headers.get('content-length')) || 0;
+                setStatus(TEXT.directProbe + (total > 0 ? ' · ' + fmtBytes(total) : ''));
+                return;
+            }
+            // HEAD 被拒（很多 CDN 返回 405）不代表不能下载，只显示类型
+            if (response.status !== 405 && response.status !== 403) {
+                var error = new Error('HTTP ' + response.status + ' ' + shortUrl(url));
+                error.status = response.status;
+                throw error;
+            }
+            setStatus(TEXT.directProbe);
+        } catch (error) {
+            if (isAbortError(error)) return;
+            setStatus(TEXT.probeFailed + (error && error.message ? error.message : error), true);
+            throw error;
+        }
+    }
+
     async function probePlaylist() {
         var refs = state.refs;
         var url = normalizeInputUrl(refs.url.value);
@@ -1530,6 +1678,16 @@
         state.probedUrl = url;
         setStatus(TEXT.probing);
         try {
+            if (looksLikeMp4(url)) {
+                try {
+                    await probeDirectMedia(url, controller);
+                } catch (error) {
+                    if (isAbortError(error)) return;
+                    state.probedUrl = '';
+                    setStatus(TEXT.probeFailed + (error && error.message ? error.message : error), true);
+                }
+                return;
+            }
             var text = await fetchPlaylist(url, { signal: controller.signal });
             if (controller.signal.aborted) return;
             var playlist = parsePlaylist(text, url);
@@ -1607,9 +1765,11 @@
             setNote(TEXT.streamUnsupported);
             return null;
         }
-        var extension = state.playlist && state.playlist.container === 'fmp4'
+        var extension = looksLikeMp4(inputUrl)
             ? 'mp4'
-            : (state.format === 'ts' ? 'ts' : 'mp4');
+            : (state.playlist && state.playlist.container === 'fmp4'
+                ? 'mp4'
+                : (state.format === 'ts' ? 'ts' : 'mp4'));
         var base = sanitizeFilename(state.refs.name.value) || state.lastFileBase || fileBaseFromUrl(inputUrl);
         try {
             var handle = await window.showSaveFilePicker({
@@ -1680,7 +1840,80 @@
             setStatus(parts.join(' · '));
         }
 
+        // 直链视频（.mp4）：直接流式下载，带进度/速度/剩余时间，支持边下边存。
+        async function downloadDirectMedia(url) {
+            var fileName = sanitizeFilename(refs.name.value) || state.lastFileBase || fileBaseFromUrl(url);
+            if (!/\.mp4$/i.test(fileName)) fileName += '.mp4';
+            setStatus(TEXT.directDownloading);
+
+            if (streamTarget) {
+                writer = createFileWriter(streamTarget.handle, function (delta) { writtenBytes += delta; });
+                await writer.open();
+                savedFileName = writer.fileName || fileName;
+            }
+
+            var response = await fetch(url, { credentials: 'include', signal: controller.signal, __m3u8Internal: true });
+            if (!response.ok) {
+                var httpError = new Error('HTTP ' + response.status + ' ' + shortUrl(url));
+                httpError.status = response.status;
+                throw httpError;
+            }
+            var total = Number(response.headers.get('content-length')) || 0;
+            var received = 0;
+            var lastPaint = 0;
+            var chunks = [];
+
+            function paint(force) {
+                var now = Date.now();
+                if (!force && now - lastPaint < 120) return;
+                lastPaint = now;
+                var elapsed = (now - startedAt) / 1000;
+                var shown = writer ? writtenBytes : received;
+                var speed = elapsed > 0.5 ? shown / elapsed : 0;
+                var parts = [total > 0 ? fmtBytes(shown) + ' / ' + fmtBytes(total) : fmtBytes(shown)];
+                var speedText = fmtSpeed(speed);
+                if (speedText) parts.push(speedText);
+                if (total > 0 && speed > 0 && shown < total) parts.push('~' + fmtDuration((total - shown) / speed));
+                setStatus(parts.join(' · '));
+                setProgress(total > 0 ? shown / total : 0);
+            }
+
+            var reader = response.body && typeof response.body.getReader === 'function' ? response.body.getReader() : null;
+            if (reader) {
+                while (true) {
+                    var step = await reader.read();
+                    if (step.done) break;
+                    var chunk = step.value;
+                    if (!chunk || !chunk.length) continue;
+                    received += chunk.length;
+                    if (writer) await writer.write(chunk);
+                    else chunks.push(chunk);
+                    paint(false);
+                }
+            } else {
+                var whole = new Uint8Array(await response.arrayBuffer());
+                received = whole.length;
+                if (writer) await writer.write(whole);
+                else chunks.push(whole);
+            }
+            if (controller.signal.aborted) throw abortError();
+
+            if (writer) {
+                await writer.close();
+                setProgress(1);
+                setStatus(TEXT.done + savedFileName + ' (' + fmtBytes(writtenBytes) + ')');
+            } else {
+                triggerDownload(new Blob(chunks, { type: 'video/mp4' }), fileName);
+                setProgress(1);
+                setStatus(TEXT.done + fileName + ' (' + fmtBytes(received) + ')');
+            }
+        }
+
         try {
+            if (looksLikeMp4(inputUrl)) {
+                await downloadDirectMedia(inputUrl);
+                return;
+            }
             var playlistText = await fetchPlaylist(inputUrl, { signal: controller.signal });
             var playlist = parsePlaylist(playlistText, inputUrl);
             if (playlist.error) throw new Error(playlist.error);
@@ -1866,6 +2099,25 @@
     }
 
     // ---------- 启动 ----------
+    // 油猴脚本等外部调用：显示面板并填入指定地址（传入地址时自动走查）。
+    function openWithUrl(url) {
+        if (state.panel) {
+            state.panel.style.display = '';
+            state.panel.classList.remove('collapsed');
+        } else {
+            createUI();
+        }
+        scanPageForMedia();
+        if (url && state.refs.url) {
+            state.refs.url.value = String(url);
+            resetQuality();
+            state.autoFilled = true;
+            syncFilenamePlaceholder();
+            renderCandidates();
+            scheduleProbe(true);
+        }
+    }
+
     function boot() {
         installNetworkSniffer();
         if (document.readyState === 'loading') {
@@ -1880,8 +2132,9 @@
             } else {
                 createUI();
             }
-            scanPageForM3u8();
+            scanPageForMedia();
         };
+        window.__m3u8InjectV2Open__ = openWithUrl;
     }
 
     boot();

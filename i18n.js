@@ -378,7 +378,7 @@
         'fMP4、Byte Range、外部音轨/字幕和边下边存均已作为常规能力提供。': 'fMP4, byte range, external audio/subtitles and streaming save are all available as regular features.',
         '强制合并只导出从范围起点开始连续成功的本地分片。': 'Force merge exports only consecutive successful local segments from the range start.',
         '点击任务进度条可查看分片状态，失败分片可点击重试。': 'Click the task progress bar to inspect segment states; click a failed segment to retry.',
-        '源站禁止跨域时：点击“复制跨域代码”→ 在视频源站按 F12 打开控制台 → 粘贴执行 → 注入面板会自动填入页面最近的 m3u8 请求，支持清晰度选择、分片重试、fMP4 拼接与边下边存。': 'When a source blocks cross-origin requests: click "Copy cross-origin code", open the source site console with F12, paste and run it; the injected panel auto-fills the most recent m3u8 request and supports quality selection, retries, fMP4 concatenation and streaming straight to disk.',
+        '源站禁止跨域时：点击“复制跨域代码”→ 在视频源站按 F12 打开控制台 → 粘贴执行 → 注入面板自动填入页面最近的请求，支持清晰度选择、分片重试、fMP4 拼接、直链 MP4 与边下边存；复制出的代码已内联注入器，不依赖工具站可达。': 'When a source blocks cross-origin requests: click "Copy cross-origin code", open the source site console with F12, paste and run it; the injected panel auto-fills the most recent request and supports quality selection, retries, fMP4 concatenation, direct MP4 links and streaming straight to disk. The copied code embeds the injector, so the source page does not need to reach this site.',
         'MP4 逐片输出为 moof+mdat 分片，播放器拖动进度条时可按片定位，比整段大分片更流畅。': 'MP4 is written as per-segment moof+mdat fragments, so players can seek by fragment instead of scanning one huge chunk.',
         '任务进度条右侧显示已下载大小与预计剩余时间，窄屏会隐藏剩余时间。': 'The task progress bar shows downloaded size and estimated time left; the ETA is hidden on narrow screens.',
         '快捷下载 URL 参数': 'Quick download URL parameters',

@@ -6453,11 +6453,61 @@ function getInjectScriptBaseUrl() {
     }
 }
 
-function buildCrossOriginInjectCode() {
+function getInlineInjectorSource() {
+    try {
+        const source = globalThis.__m3u8InjectorSource__;
+        return typeof source === 'string' && source.length > 0 ? source : '';
+    } catch (_) {
+        return '';
+    }
+}
+
+let inlineMuxSourceCache = null;
+
+async function loadInlineMuxSource() {
+    if (inlineMuxSourceCache !== null) return inlineMuxSourceCache;
+    try {
+        const base = getInjectScriptBaseUrl();
+        const response = await fetch(new URL('vendor/mux.min.js', base).href);
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        inlineMuxSourceCache = await response.text();
+    } catch (_) {
+        // 通过 file:// 打开时浏览器不允许读取本地文件；注入器会退回到按 BASE 加载 mux.js。
+        inlineMuxSourceCache = '';
+    }
+    return inlineMuxSourceCache;
+}
+
+// 自包含注入代码：把整段注入器（以及取得到的 mux.js）内联进剪贴板。
+// 目标页面不需要能访问工具站，也不受外站 CSP / http(s) 混用影响。
+function buildInlineInjectCode({ base, seedUrl, muxSource }) {
+    const source = getInlineInjectorSource();
+    if (!source) return '';
+    const lines = [
+        '(function(){',
+        'if(window.__m3u8InjectV2Loaded__){window.__m3u8InjectV2Open__?window.__m3u8InjectV2Open__(window.__M3U8_SEED_URL__||""):(window.__m3u8InjectV2Show__&&window.__m3u8InjectV2Show__());return;}',
+        'window.__M3U8_BASE__=' + JSON.stringify(base) + ';'
+    ];
+    if (seedUrl) lines.push('window.__M3U8_SEED_URL__=' + JSON.stringify(seedUrl) + ';');
+    if (muxSource) lines.push('window.__M3U8_MUX_SOURCE__=' + JSON.stringify(muxSource) + ';');
+    lines.push(source);
+    lines.push('})();');
+    return lines.join('\n');
+}
+
+function buildCrossOriginInjectCode(options = {}) {
     const base = getInjectScriptBaseUrl();
-    const scriptUrl = new URL('inject.js?v=202611140003', base).href;
     const seedInput = document.getElementById('new-url');
     const seedUrl = String(seedInput?.value || '').trim();
+    const inlineCode = buildInlineInjectCode({
+        base,
+        seedUrl,
+        muxSource: typeof options.muxSource === 'string' ? options.muxSource : ''
+    });
+    if (inlineCode) return inlineCode;
+
+    // 回退：库模式源码不可用时，按原来的方式从工具站加载 inject.js
+    const scriptUrl = new URL('inject.js?v=202612310001', base).href;
     return '(function(){'
         + 'if(window.__m3u8InjectV2Loaded__){window.__m3u8InjectV2Show__&&window.__m3u8InjectV2Show__();return;}'
         + 'window.__M3U8_BASE__=' + JSON.stringify(base) + ';'
@@ -6487,7 +6537,8 @@ function copyTextViaExecCommand(text) {
 }
 
 async function copyCrossOriginInjectCode() {
-    const code = buildCrossOriginInjectCode();
+    const muxSource = getInlineInjectorSource() ? await loadInlineMuxSource() : '';
+    const code = buildCrossOriginInjectCode({ muxSource });
     let copied = false;
     try {
         if (globalThis.navigator?.clipboard?.writeText) {
