@@ -2853,6 +2853,45 @@ svg.task-row__status-icon {
     font-size: 0.6875rem;
 }
 
+/* 实测参数行与「虚标 / 实测同 X」标签 */
+.download-quality-option__measured {
+    font-size: 0.75rem;
+    line-height: 1.45;
+    color: var(--text-main);
+    opacity: 0.66;
+    font-variant-numeric: tabular-nums;
+}
+
+.download-quality-option__badges {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 0.25rem;
+    align-self: start;
+}
+
+.download-quality-option__badge.is-warning {
+    background: rgba(184, 74, 74, 0.12);
+    color: #8d3434;
+}
+
+.download-quality-option__badge.is-muted {
+    background: transparent;
+    border: 1px dashed rgba(38, 40, 43, 0.16);
+    color: var(--text-muted);
+    font-weight: 500;
+}
+
+[data-theme="dark"] .download-quality-option__badge.is-warning {
+    background: rgba(255, 118, 118, 0.14);
+    color: #ffabab;
+}
+
+[data-theme="dark"] .download-quality-option__badge.is-muted {
+    border-color: rgba(255, 255, 255, 0.18);
+    color: var(--text-muted);
+}
+
 [data-theme="dark"] .download-quality-option:hover,
 [data-theme="dark"] .force-merge-option:hover {
     border-color: rgba(255, 255, 255, 0.16);

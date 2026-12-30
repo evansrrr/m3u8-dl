@@ -43,6 +43,11 @@ const suspendedTaskExecutions = new Set();
 let activeTaskDetailsId = null;
 let pendingQualitySelectionId = '';
 let pendingTaskDraft = null;
+const qualityPlaylistCache = new Map();
+const qualityPlaylistInflight = new Map();
+const qualityStreamCache = new Map();
+const qualityStreamInflight = new Map();
+let pendingQualityManualSelection = false;
 const automaticQualityModalShownVersions = new Map();
 const pendingAutomaticQualityTaskIds = [];
 let automaticQualityModalTaskId = null;
@@ -3401,6 +3406,595 @@ function formatQualityBandwidth(bandwidth) {
     return `${Math.round(numericValue / 1000)} kbps`;
 }
 
+const QUALITY_PROBE_TIMEOUT_MS = 10000;
+const QUALITY_PROBE_MAX_COUNT = 6;
+const QUALITY_PROBE_CONCURRENCY = 3;
+const QUALITY_PROBE_SEGMENT_BYTES = 256 * 1024;
+const QUALITY_PROBE_INIT_BYTES = 128 * 1024;
+// 实测 TS 码率换算成 MP4 体积的经验系数：去掉 188 字节包头后约为原始分片的 95.5%。
+const TS_TO_MP4_BYTES_RATIO = 0.955;
+
+function formatEstimatedMegabytes(bytes) {
+    const value = Number(bytes);
+    if (!Number.isFinite(value) || value <= 0) return '0 MB';
+    const mebibytes = value / MEBIBYTE;
+    if (mebibytes >= 1024) {
+        const gibibytes = mebibytes / 1024;
+        return `${gibibytes >= 10 ? Math.round(gibibytes) : gibibytes.toFixed(1)} GB`;
+    }
+    if (mebibytes >= 100) return `${Math.round(mebibytes)} MB`;
+    return `${Math.max(0.1, mebibytes).toFixed(1)} MB`;
+}
+
+function formatMeasuredFrameRate(fps) {
+    const value = Number(fps);
+    if (!Number.isFinite(value) || value <= 0) return '';
+    return String(Number(value.toFixed(2)));
+}
+
+function getTaskDurationSeconds(task) {
+    const declared = Number(task?.durationSeconds);
+    if (Number.isFinite(declared) && declared > 0) return declared;
+
+    const segments = Array.isArray(task?.segments) ? task.segments : [];
+    let total = 0;
+    segments.forEach(segment => {
+        const duration = Number(segment?.durationSeconds);
+        if (Number.isFinite(duration) && duration > 0) total += duration;
+    });
+    return total;
+}
+
+/* ---------- fMP4 / moof 解析：读出真实分辨率与帧率 ---------- */
+
+function readMp4Uint32(bytes, offset) {
+    if (offset + 4 > bytes.length) return NaN;
+    return ((bytes[offset] << 24) | (bytes[offset + 1] << 16) | (bytes[offset + 2] << 8) | bytes[offset + 3]) >>> 0;
+}
+
+function readMp4BoxType(bytes, offset) {
+    if (offset + 4 > bytes.length) return '';
+    return String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
+}
+
+function walkMp4Boxes(bytes, start, end, visit) {
+    let cursor = start;
+    while (cursor + 8 <= end) {
+        let size = readMp4Uint32(bytes, cursor);
+        const type = readMp4BoxType(bytes, cursor + 4);
+        let header = 8;
+        if (size === 1) {
+            const high = readMp4Uint32(bytes, cursor + 8);
+            const low = readMp4Uint32(bytes, cursor + 12);
+            if (!Number.isFinite(high) || !Number.isFinite(low)) return;
+            size = high * 4294967296 + low;
+            header = 16;
+        }
+        if (size === 0) size = end - cursor;
+        if (!Number.isFinite(size) || size < header || cursor + size > end) return;
+        visit(type, cursor, cursor + size, header);
+        cursor += size;
+    }
+}
+
+function findMp4Box(bytes, start, end, type) {
+    let found = null;
+    walkMp4Boxes(bytes, start, end, (boxType, boxStart, boxEnd, header) => {
+        if (!found && boxType === type) found = { start: boxStart, end: boxEnd, header };
+    });
+    return found;
+}
+
+function findMp4BoxPath(bytes, start, end, path) {
+    let current = { start, end, header: 0 };
+    for (const type of path) {
+        const next = findMp4Box(bytes, current.start + current.header, current.end, type);
+        if (!next) return null;
+        current = next;
+    }
+    return current;
+}
+
+function readMp4Tracks(bytes) {
+    const moov = findMp4Box(bytes, 0, bytes.length, 'moov');
+    const tracks = [];
+    if (!moov) return tracks;
+    walkMp4Boxes(bytes, moov.start + moov.header, moov.end, (type, start, end, header) => {
+        if (type !== 'trak') return;
+        const tkhd = findMp4Box(bytes, start + header, end, 'tkhd');
+        const mdhd = findMp4BoxPath(bytes, start + header, end, ['mdia', 'mdhd']);
+        const hdlr = findMp4BoxPath(bytes, start + header, end, ['mdia', 'hdlr']);
+        if (!tkhd || !mdhd || !hdlr) return;
+        const tkhdContent = tkhd.start + tkhd.header;
+        const mdhdContent = mdhd.start + mdhd.header;
+        const tkhdVersion = bytes[tkhdContent];
+        const mdhdVersion = bytes[mdhdContent];
+        tracks.push({
+            handler: readMp4BoxType(bytes, hdlr.start + hdlr.header + 8),
+            trackId: readMp4Uint32(bytes, tkhdContent + (tkhdVersion === 1 ? 20 : 12)),
+            width: readMp4Uint32(bytes, tkhdContent + (tkhdVersion === 1 ? 92 : 76)) / 65536,
+            height: readMp4Uint32(bytes, tkhdContent + (tkhdVersion === 1 ? 92 : 76) + 4) / 65536,
+            timescale: readMp4Uint32(bytes, mdhdContent + (mdhdVersion === 1 ? 20 : 12))
+        });
+    });
+    return tracks;
+}
+
+function readMp4FragmentSampleStats(bytes, trackId) {
+    let stats = null;
+    walkMp4Boxes(bytes, 0, bytes.length, (type, moofStart, moofEnd, moofHeader) => {
+        if (type !== 'moof' || stats) return;
+        walkMp4Boxes(bytes, moofStart + moofHeader, moofEnd, (trafType, trafStart, trafEnd, trafHeader) => {
+            if (trafType !== 'traf' || stats) return;
+            const tfhd = findMp4Box(bytes, trafStart + trafHeader, trafEnd, 'tfhd');
+            const trun = findMp4Box(bytes, trafStart + trafHeader, trafEnd, 'trun');
+            if (!tfhd || !trun) return;
+
+            const tfhdFlags = readMp4Uint32(bytes, tfhd.start + tfhd.header) & 0xffffff;
+            let cursor = tfhd.start + tfhd.header + 4;
+            const fragmentTrackId = readMp4Uint32(bytes, cursor);
+            cursor += 4;
+            let defaultDuration = 0;
+            if (tfhdFlags & 0x01) cursor += 8;
+            if (tfhdFlags & 0x02) cursor += 4;
+            if (tfhdFlags & 0x08) defaultDuration = readMp4Uint32(bytes, cursor);
+            if (trackId > 0 && fragmentTrackId !== trackId) return;
+
+            const trunFlags = readMp4Uint32(bytes, trun.start + trun.header) & 0xffffff;
+            let sampleCursor = trun.start + trun.header + 4;
+            const sampleCount = readMp4Uint32(bytes, sampleCursor);
+            sampleCursor += 4;
+            if (trunFlags & 0x01) sampleCursor += 4;
+            if (trunFlags & 0x04) sampleCursor += 4;
+
+            let samples = 0;
+            let durationSum = 0;
+            for (let index = 0; index < sampleCount; index += 1) {
+                let duration = defaultDuration;
+                if (trunFlags & 0x100) {
+                    if (sampleCursor + 4 > trun.end) break;
+                    duration = readMp4Uint32(bytes, sampleCursor);
+                    sampleCursor += 4;
+                }
+                if (trunFlags & 0x200) sampleCursor += 4;
+                if (trunFlags & 0x400) sampleCursor += 4;
+                if (trunFlags & 0x800) sampleCursor += 4;
+                if (sampleCursor > trun.end) break;
+                if (duration > 0) {
+                    samples += 1;
+                    durationSum += duration;
+                }
+            }
+            if (samples > 0 && durationSum > 0) stats = { samples, durationSum };
+        });
+    });
+    return stats;
+}
+
+function readMeasuredVideoInfo(initBytes, mediaBytes) {
+    const hasInit = initBytes instanceof Uint8Array && initBytes.byteLength > 0;
+    const hasMedia = mediaBytes instanceof Uint8Array && mediaBytes.byteLength > 0;
+    if (!hasInit && !hasMedia) return null;
+
+    const totalLength = (hasInit ? initBytes.byteLength : 0) + (hasMedia ? mediaBytes.byteLength : 0);
+    const merged = new Uint8Array(totalLength);
+    let offset = 0;
+    if (hasInit) {
+        merged.set(initBytes, offset);
+        offset += initBytes.byteLength;
+    }
+    if (hasMedia) merged.set(mediaBytes, offset);
+
+    const tracks = readMp4Tracks(merged);
+    const video = tracks.find(track => track.handler === 'vide');
+    if (!video || !(video.width > 0) || !(video.height > 0)) return null;
+
+    const stats = readMp4FragmentSampleStats(merged, video.trackId);
+    const timebase = Number(video.timescale);
+    const fps = stats && timebase > 0
+        ? (stats.samples * timebase) / stats.durationSum
+        : 0;
+    return {
+        width: Math.round(video.width),
+        height: Math.round(video.height),
+        fps: Number.isFinite(fps) && fps > 0 && fps < 240 ? fps : 0
+    };
+}
+
+function transmuxProbeSegment(bytes) {
+    const Transmuxer = globalThis.muxjs?.mp4?.Transmuxer;
+    if (typeof Transmuxer !== 'function' || !(bytes instanceof Uint8Array) || bytes.byteLength === 0) return null;
+    let initSegment = null;
+    let fragment = null;
+    let transmuxer = null;
+    try {
+        transmuxer = new Transmuxer();
+        transmuxer.on('data', segment => {
+            if (!initSegment && segment?.initSegment instanceof Uint8Array) initSegment = segment.initSegment;
+            if (!fragment && segment?.data instanceof Uint8Array) fragment = segment.data;
+        });
+        transmuxer.push(bytes);
+        transmuxer.flush();
+    } catch {
+        return null;
+    } finally {
+        try {
+            transmuxer?.dispose?.();
+        } catch {
+            // 探测用的 Transmuxer 释放失败不影响主流程。
+        }
+    }
+    return initSegment ? { initSegment, fragment } : null;
+}
+
+/* ---------- 分片头部抓取（Range 小样本） ---------- */
+
+async function readResponseBytesWithLimit(response, limit) {
+    if (!response.body || typeof response.body.getReader !== 'function') {
+        const buffer = await response.arrayBuffer();
+        return new Uint8Array(buffer).subarray(0, limit);
+    }
+    const reader = response.body.getReader();
+    const chunks = [];
+    let received = 0;
+    try {
+        while (received < limit) {
+            const { done, value } = await reader.read();
+            if (done || !value) break;
+            const remain = limit - received;
+            const chunk = value.length > remain ? value.subarray(0, remain) : value;
+            chunks.push(chunk);
+            received += chunk.length;
+        }
+    } finally {
+        try {
+            await reader.cancel();
+        } catch {
+            // 已经读完或连接被复用时 cancel 会抛错，忽略即可。
+        }
+    }
+    const merged = new Uint8Array(received);
+    let offset = 0;
+    chunks.forEach(chunk => {
+        merged.set(chunk, offset);
+        offset += chunk.length;
+    });
+    return merged;
+}
+
+async function fetchProbeBytes(task, url, byteLimit, startByte = 0) {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), QUALITY_PROBE_TIMEOUT_MS) : null;
+    try {
+        const from = Math.max(0, Number(startByte) || 0);
+        const to = from + Math.max(1, byteLimit) - 1;
+        const request = async signal => {
+            const requestSignal = signal || controller?.signal || null;
+            const response = await fetch(url, {
+                headers: { Range: `bytes=${from}-${to}` },
+                ...(requestSignal ? { signal: requestSignal } : {})
+            });
+            if (!response.ok && response.status !== 206) throw new Error(`HTTP ${response.status}`);
+            const contentRange = response.headers.get('content-range') || '';
+            const rangeMatch = /\/(\d+)\s*$/.exec(contentRange);
+            let totalBytes = rangeMatch ? Number(rangeMatch[1]) : 0;
+            if (!(totalBytes > 0)) {
+                const contentLength = Number(response.headers.get('content-length'));
+                if (Number.isFinite(contentLength) && contentLength > 0) totalBytes = contentLength;
+            }
+            const bytes = await readResponseBytesWithLimit(response, byteLimit);
+            return { value: { bytes, totalBytes }, status: response.status };
+        };
+        return typeof withDownloadRequestLease === 'function'
+            ? await withDownloadRequestLease(task, url, request)
+            : await request(controller?.signal || null);
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
+}
+
+function resolveProbeSegmentBytes(totalBytes, byteRange) {
+    const rangeStart = Number(byteRange?.start);
+    const rangeEnd = Number(byteRange?.end);
+    if (Number.isFinite(rangeStart) && Number.isFinite(rangeEnd) && rangeEnd >= rangeStart) {
+        return rangeEnd - rangeStart + 1;
+    }
+    return Number(totalBytes) || 0;
+}
+
+function buildMeasuredBitrate(bytes, durationSeconds, container) {
+    const totalBytes = Number(bytes);
+    const duration = Number(durationSeconds);
+    if (!(totalBytes > 0) || !(duration > 0)) return { bitrateBps: 0, estimatedMp4BitrateBps: 0 };
+    const bitrateBps = (totalBytes * 8) / duration;
+    const isTransportStream = String(container || '') !== 'fmp4';
+    return {
+        bitrateBps,
+        estimatedMp4BitrateBps: bitrateBps * (isTransportStream ? TS_TO_MP4_BYTES_RATIO : 1)
+    };
+}
+
+/* ---------- 探测：播放列表 + 首个分片实测参数 ---------- */
+
+async function probeQualityPlaylist(task, quality) {
+    const playlistUrl = String(quality?.url || '');
+    if (!playlistUrl) return null;
+    if (qualityPlaylistCache.has(playlistUrl)) return qualityPlaylistCache.get(playlistUrl);
+    const inflight = qualityPlaylistInflight.get(playlistUrl);
+    if (inflight) return inflight;
+
+    const probe = (async () => {
+        const entry = { durationSeconds: 0, firstSegment: null };
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), QUALITY_PROBE_TIMEOUT_MS) : null;
+        try {
+            const request = async signal => {
+                const requestSignal = signal || controller?.signal || null;
+                const response = await fetch(playlistUrl, requestSignal ? { signal: requestSignal } : undefined);
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                return { value: { text: await response.text(), url: response.url || playlistUrl }, status: response.status };
+            };
+            const result = typeof withDownloadRequestLease === 'function'
+                ? await withDownloadRequestLease(task, playlistUrl, request)
+                : await request(controller?.signal || null);
+            const parsed = parseM3U8Playlist(result.text, result.url);
+            if (parsed?.type === 'media') {
+                entry.durationSeconds = Number(parsed.durationSeconds) || 0;
+                const first = Array.isArray(parsed.segments) ? parsed.segments[0] : null;
+                if (first?.url) {
+                    entry.firstSegment = {
+                        url: first.url,
+                        durationSeconds: Number(first.durationSeconds) || 0,
+                        container: String(first.container || parsed.container || ''),
+                        initSegment: first.initSegment || null,
+                        byteRange: first.byteRange || null
+                    };
+                }
+            }
+        } catch {
+            // 探测失败不影响下载：列表里退回声明码率与每分钟体积。
+        } finally {
+            if (timer) clearTimeout(timer);
+        }
+        qualityPlaylistCache.set(playlistUrl, entry);
+        return entry;
+    })();
+
+    qualityPlaylistInflight.set(playlistUrl, probe);
+    try {
+        return await probe;
+    } finally {
+        qualityPlaylistInflight.delete(playlistUrl);
+    }
+}
+
+async function measureSegmentStream(task, segment) {
+    if (!segment?.url) return null;
+    const isFmp4 = String(segment.container || '') === 'fmp4'
+        || Boolean(segment.initSegment?.url);
+    const byteRangeStart = Number(segment.byteRange?.start) || 0;
+
+    if (isFmp4) {
+        let initBytes = null;
+        if (segment.initSegment?.url) {
+            const initResponse = await fetchProbeBytes(
+                task,
+                segment.initSegment.url,
+                QUALITY_PROBE_INIT_BYTES,
+                Number(segment.initSegment.byteRange?.start) || 0
+            );
+            initBytes = initResponse?.bytes || null;
+        }
+        const mediaResponse = await fetchProbeBytes(task, segment.url, QUALITY_PROBE_SEGMENT_BYTES, byteRangeStart);
+        const info = readMeasuredVideoInfo(initBytes, mediaResponse?.bytes);
+        if (!info) return null;
+        return {
+            ...info,
+            container: 'fmp4',
+            ...buildMeasuredBitrate(
+                resolveProbeSegmentBytes(mediaResponse?.totalBytes, segment.byteRange),
+                segment.durationSeconds,
+                'fmp4'
+            )
+        };
+    }
+
+    const headResponse = await fetchProbeBytes(task, segment.url, QUALITY_PROBE_SEGMENT_BYTES, byteRangeStart);
+    const transmuxed = transmuxProbeSegment(headResponse?.bytes);
+    if (!transmuxed) return null;
+    const info = readMeasuredVideoInfo(transmuxed.initSegment, transmuxed.fragment);
+    if (!info) return null;
+    return {
+        ...info,
+        container: 'transport-stream',
+        ...buildMeasuredBitrate(
+            resolveProbeSegmentBytes(headResponse?.totalBytes, segment.byteRange),
+            segment.durationSeconds,
+            'transport-stream'
+        )
+    };
+}
+
+async function probeQualityStreamInfo(task, quality) {
+    const playlistUrl = String(quality?.url || '');
+    if (!playlistUrl) return null;
+    if (qualityStreamCache.has(playlistUrl)) return qualityStreamCache.get(playlistUrl);
+    const inflight = qualityStreamInflight.get(playlistUrl);
+    if (inflight) return inflight;
+
+    const probe = (async () => {
+        let measured = null;
+        try {
+            const playlist = await probeQualityPlaylist(task, quality);
+            if (playlist?.firstSegment) measured = await measureSegmentStream(task, playlist.firstSegment);
+        } catch {
+            measured = null;
+        }
+        qualityStreamCache.set(playlistUrl, measured);
+        return measured;
+    })();
+
+    qualityStreamInflight.set(playlistUrl, probe);
+    try {
+        return await probe;
+    } finally {
+        qualityStreamInflight.delete(playlistUrl);
+    }
+}
+
+function getCachedQualityDurationSeconds(quality) {
+    const cached = Number(qualityPlaylistCache.get(String(quality?.url || ''))?.durationSeconds);
+    return Number.isFinite(cached) && cached > 0 ? cached : 0;
+}
+
+function getMeasuredQualityInfo(quality) {
+    return qualityStreamCache.get(String(quality?.url || '')) || null;
+}
+
+function getQualityEffectiveBitrate(quality) {
+    const measured = getMeasuredQualityInfo(quality);
+    const estimated = Number(measured?.estimatedMp4BitrateBps);
+    if (Number.isFinite(estimated) && estimated > 0) return estimated;
+    const declared = Number(quality?.bandwidthValue);
+    return Number.isFinite(declared) && declared > 0 ? declared : 0;
+}
+
+function getQualityEstimatedBytes(quality, durationSeconds) {
+    const bitrate = getQualityEffectiveBitrate(quality);
+    const duration = Number(durationSeconds);
+    if (!(bitrate > 0)) return 0;
+    if (!Number.isFinite(duration) || duration <= 0) return 0;
+    return (bitrate / 8) * duration;
+}
+
+function getQualityEstimatedSizeLabel(task, quality) {
+    const durationSeconds = getTaskDurationSeconds(task) || getCachedQualityDurationSeconds(quality);
+    const totalBytes = getQualityEstimatedBytes(quality, durationSeconds);
+    if (totalBytes > 0) return `约 ${formatEstimatedMegabytes(totalBytes)}`;
+    const perMinuteBytes = getQualityEstimatedBytes(quality, 60);
+    return perMinuteBytes > 0 ? `约 ${formatEstimatedMegabytes(perMinuteBytes)}/分钟` : '';
+}
+
+function getQualityMeasuredLabel(quality) {
+    const measured = getMeasuredQualityInfo(quality);
+    if (!measured || !(measured.width > 0)) return '';
+    const parts = [`实测 ${measured.width}x${measured.height}`];
+    const fpsLabel = formatMeasuredFrameRate(measured.fps);
+    if (fpsLabel) parts.push(`${fpsLabel}fps`);
+    const bitrateBps = Number(measured.bitrateBps);
+    if (bitrateBps > 0) parts.push(`${(bitrateBps / 1000000).toFixed(2)} Mbps`);
+    return parts.join(' · ');
+}
+
+function isQualityOverclaimed(quality) {
+    const measured = getMeasuredQualityInfo(quality);
+    if (!measured) return false;
+    const declaredPixels = getQualityResolutionPixels(quality?.resolution) || Number(quality?.resolutionPixels) || 0;
+    const measuredPixels = measured.width * measured.height;
+    const declaredBitrate = Number(quality?.bandwidthValue) || 0;
+    const measuredBitrate = Number(measured.bitrateBps) || 0;
+    const resolutionOverclaimed = declaredPixels > 0 && measuredPixels > 0 && measuredPixels < declaredPixels * 0.9;
+    const bitrateOverclaimed = declaredBitrate > 0 && measuredBitrate > 0 && measuredBitrate < declaredBitrate * 0.72;
+    return resolutionOverclaimed || bitrateOverclaimed;
+}
+
+function findMeasuredEquivalentQuality(quality, qualities) {
+    const measured = getMeasuredQualityInfo(quality);
+    if (!measured) return null;
+    const measuredBitrate = Number(measured.estimatedMp4BitrateBps) || Number(measured.bitrateBps) || 0;
+    if (!(measuredBitrate > 0)) return null;
+
+    let cheapest = null;
+    (Array.isArray(qualities) ? qualities : []).forEach(other => {
+        if (other === quality) return;
+        const otherMeasured = getMeasuredQualityInfo(other);
+        if (!otherMeasured) return;
+        if (Math.abs(otherMeasured.width - measured.width) > 2) return;
+        if (Math.abs(otherMeasured.height - measured.height) > 2) return;
+        if (Math.abs((otherMeasured.fps || 0) - (measured.fps || 0)) > 1.2) return;
+        const otherBitrate = Number(otherMeasured.estimatedMp4BitrateBps) || Number(otherMeasured.bitrateBps) || 0;
+        if (!(otherBitrate > 0) || otherBitrate > measuredBitrate * 1.02) return;
+        const declaredOther = Number(other?.bandwidthValue) || 0;
+        const declaredSelf = Number(quality?.bandwidthValue) || 0;
+        // 只有“实测不更高、声明更低”的档才算更划算的等价档，避免两档互相标注。
+        if (!(otherBitrate < measuredBitrate * 0.98 || declaredOther < declaredSelf)) return;
+        if (!cheapest || otherBitrate < cheapest.bitrate) cheapest = { quality: other, bitrate: otherBitrate };
+    });
+    return cheapest?.quality || null;
+}
+
+function resolveAdaptiveRecommendedQualityId(qualities) {
+    if (!Array.isArray(qualities) || qualities.length === 0) return '';
+    const hasMeasured = qualities.some(quality => getMeasuredQualityInfo(quality));
+    if (!hasMeasured) return getRecommendedQualityId(qualities);
+
+    const ranked = qualities.map((quality, index) => {
+        const measured = getMeasuredQualityInfo(quality);
+        return {
+            quality,
+            index,
+            pixels: measured
+                ? measured.width * measured.height
+                : (getQualityResolutionPixels(quality?.resolution) || Number(quality?.resolutionPixels) || 0),
+            fps: measured ? Number(measured.fps) || 0 : 0,
+            bitrate: getQualityEffectiveBitrate(quality),
+            measured: Boolean(measured)
+        };
+    }).sort((left, right) => {
+        // 先按实测分辨率，再按实测帧率；两者相同则选码率更低、声明更低的那档（同画质不重复付费）。
+        if (right.pixels !== left.pixels) return right.pixels - left.pixels;
+        if (right.fps !== left.fps) return right.fps - left.fps;
+        if (left.bitrate !== right.bitrate) return left.bitrate - right.bitrate;
+        const declaredLeft = Number(left.quality?.bandwidthValue) || 0;
+        const declaredRight = Number(right.quality?.bandwidthValue) || 0;
+        if (declaredLeft !== declaredRight) return declaredLeft - declaredRight;
+        return left.index - right.index;
+    });
+    return ranked[0]?.quality?.id || '';
+}
+
+async function runWithConcurrency(items, limit, worker) {
+    const queue = [...items];
+    const runners = Array.from({ length: Math.min(limit, queue.length) }, async () => {
+        while (queue.length > 0) {
+            const item = queue.shift();
+            try {
+                await worker(item);
+            } catch {
+                // 单个清晰度探测失败不应中断其它清晰度。
+            }
+        }
+    });
+    await Promise.all(runners);
+}
+
+function requestDownloadQualityProbes(task) {
+    const qualities = Array.isArray(task?.qualities) ? task.qualities : [];
+    if (qualities.length === 0) return;
+
+    const targets = qualities
+        .filter(quality => String(quality?.url || ''))
+        .slice(0, QUALITY_PROBE_MAX_COUNT);
+    const pending = targets.filter(quality => {
+        const url = String(quality.url);
+        return !qualityStreamCache.has(url) && !qualityStreamInflight.has(url);
+    });
+    if (pending.length === 0) return;
+
+    const qualitiesRef = qualities;
+    void runWithConcurrency(pending, QUALITY_PROBE_CONCURRENCY, quality => probeQualityStreamInfo(task, quality))
+        .then(() => {
+            if (activeModalId !== 'download-quality') return;
+            const currentModel = getPendingTaskQualityModalModel();
+            if (!currentModel || currentModel.qualities !== qualitiesRef) return;
+            if (!pendingQualityManualSelection) {
+                const adaptiveQualityId = resolveAdaptiveRecommendedQualityId(qualitiesRef);
+                if (adaptiveQualityId) pendingQualitySelectionId = adaptiveQualityId;
+            }
+            renderDownloadQualityModalContent(currentModel);
+        });
+}
+
 function getQualityResolutionPixels(resolution) {
     const normalizedResolution = formatQualityResolution(resolution);
     const match = normalizedResolution.match(/^(\d+)\s*x\s*(\d+)$/i);
@@ -4891,9 +5485,11 @@ function getPendingTaskQualityModalModel() {
         title: pendingTaskDraft.title,
         qualities: pendingTaskDraft.qualities,
         mediaRenditions: pendingTaskDraft.mediaRenditions,
+        durationSeconds: Number(pendingTaskDraft.durationSeconds) || 0,
+        segments: Array.isArray(pendingTaskDraft.segments) ? pendingTaskDraft.segments : [],
         selectedQualityId: pendingQualitySelectionId
             || pendingTaskDraft.selectedQualityId
-            || getRecommendedQualityId(pendingTaskDraft.qualities),
+            || resolveAdaptiveRecommendedQualityId(pendingTaskDraft.qualities),
         selectedAudioRenditionId: pendingTaskDraft.selectedAudioRenditionId || '',
         selectedSubtitleRenditionId: pendingTaskDraft.selectedSubtitleRenditionId || ''
     };
@@ -5680,7 +6276,8 @@ function renderDownloadQualityModalContent(task) {
         return;
     }
 
-    const selectedQualityId = pendingQualitySelectionId || task?.selectedQualityId || getRecommendedQualityId(qualities);
+    const recommendedQualityId = resolveAdaptiveRecommendedQualityId(qualities);
+    const selectedQualityId = pendingQualitySelectionId || task?.selectedQualityId || recommendedQualityId;
     const selectedQuality = qualities.find(quality => String(quality.id) === String(selectedQualityId)) || qualities[0];
     confirmBtn.disabled = !selectedQualityId;
 
@@ -5692,8 +6289,26 @@ function renderDownloadQualityModalContent(task) {
         const bandwidthLabel = typeof quality.bandwidth === 'string' && quality.bandwidth
             ? quality.bandwidth
             : formatQualityBandwidth(quality.bandwidthValue);
-        const metaParts = [resolutionLabel, bandwidthLabel].filter(Boolean);
+        const sizeLabel = getQualityEstimatedSizeLabel(task, quality);
+        const metaParts = [resolutionLabel, bandwidthLabel, sizeLabel].filter(Boolean);
         const optionLabel = quality.label || getQualityDisplayLabel(quality, index);
+        const measuredLabel = getQualityMeasuredLabel(quality);
+        const equivalentQuality = findMeasuredEquivalentQuality(quality, qualities);
+
+        const badges = [];
+        if (qualityId === String(recommendedQualityId)) {
+            badges.push({ text: '推荐', variant: '' });
+        }
+        if (isQualityOverclaimed(quality)) {
+            badges.push({ text: '虚标', variant: 'is-warning' });
+        }
+        if (equivalentQuality) {
+            const equivalentIndex = displayQualities.indexOf(equivalentQuality);
+            const equivalentLabel = equivalentQuality.label
+                || getQualityDisplayLabel(equivalentQuality, equivalentIndex >= 0 ? equivalentIndex : 0);
+            badges.push({ text: `实测同 ${equivalentLabel}`, variant: 'is-muted' });
+        }
+        const visibleBadges = badges.slice(0, 2);
 
         return `
             <label class="download-quality-option${isChecked ? ' is-selected' : ''}" for="download-quality-${escapeHTML(qualityId)}">
@@ -5711,16 +6326,23 @@ function renderDownloadQualityModalContent(task) {
                     ${metaParts.length > 0
             ? `<span class="download-quality-option__meta">${escapeHTML(metaParts.join(' / '))}</span>`
             : ''}
+                    ${measuredLabel
+            ? `<span class="download-quality-option__measured">${escapeHTML(measuredLabel)}</span>`
+            : ''}
                 </span>
-                ${quality.isRecommended ? '<span class="download-quality-option__badge">推荐</span>' : ''}
+                ${visibleBadges.length > 0
+            ? `<span class="download-quality-option__badges">${visibleBadges.map(badge => `<span class="download-quality-option__badge${badge.variant ? ` ${badge.variant}` : ''}">${escapeHTML(badge.text)}</span>`).join('')}</span>`
+            : ''}
             </label>
         `;
     }).join('');
+    requestDownloadQualityProbes(task);
     renderDownloadRenditionOptions(task, selectedQuality);
 }
 
 function selectDownloadQualityOption(taskId, qualityId) {
     pendingQualitySelectionId = String(qualityId);
+    pendingQualityManualSelection = true;
     void taskId;
 
     const modalModel = getPendingTaskQualityModalModel();
@@ -5796,6 +6418,7 @@ function openDownloadQualityModal(taskId) {
     const modalModel = getPendingTaskQualityModalModel();
     if (!modalModel) return;
 
+    pendingQualityManualSelection = false;
     pendingQualitySelectionId = modalModel.selectedQualityId;
     renderDownloadQualityModalContent(modalModel);
     activateDownloadOptionTab('quality');

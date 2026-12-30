@@ -95,6 +95,7 @@
         '默认清晰度': 'Default quality',
         '等待加载码率、分辨率与分段信息': 'Waiting for bitrate, resolution and segment info',
         '推荐': 'Recommended',
+        '虚标': 'Overclaimed',
         '下载音轨列表': 'Download audio list',
         '下载字幕列表': 'Download subtitle list',
         '已选择外部音轨或字幕，将分别保存多个文件；浏览器可能会请求权限，请选择允许多个文件下载。直接打开视频可能无声，需要手动加载音轨或合并后播放。': 'An external audio track or subtitles are selected, so several files will be saved. The browser may ask for permission: allow multiple downloads. The video may play without sound until the track is loaded or merged.',
@@ -458,6 +459,12 @@
     }
 
     var RULES = [
+        [/^(.+?) \/ 约 ([0-9.]+ [MG]B)\/分钟$/, function (m) { return m[1] + ' / ≈ ' + m[2] + '/min'; }],
+        [/^(.+?) \/ 约 ([0-9.]+ [MG]B)$/, function (m) { return m[1] + ' / ≈ ' + m[2]; }],
+        [/^实测同 (.+)$/, function (m) { return 'Same as ' + tr(m[1]); }],
+        [/^实测 (.+)$/, function (m) { return 'Measured ' + m[1]; }],
+        [/^约 ([0-9.]+ [MG]B)\/分钟$/, function (m) { return '≈ ' + m[1] + '/min'; }],
+        [/^约 ([0-9.]+ [MG]B)$/, function (m) { return '≈ ' + m[1]; }],
         [/^已选 (\d+) 项$/, function (m) { return m[1] + ' selected'; }],
         [/^排队中 · 第 (\d+) 个$/, function (m) { return 'Queued · position ' + m[1]; }],
         [/^范围 (\d+)-(\d+) \/ (\d+) 片$/, function (m) { return 'Range ' + m[1] + '-' + m[2] + ' / ' + m[3] + ' segments'; }],
