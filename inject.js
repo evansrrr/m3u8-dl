@@ -72,6 +72,8 @@
                 keyGroupMismatch: '不支持的密钥格式：',
                 retrying: '重试第 ',
                 noMap: '缺少 fMP4 初始化片段',
+                cfBlocked: '（被 Cloudflare 拦截或需要人机验证）',
+                corsHint: '（响应无法读取：可能是跨域被拒绝、Cloudflare 拦截或网络中断）',
                 streamLabel: '边下边存',
                 streamHint: '边下载边写盘，长视频不占内存',
                 pickFailed: '无法选择保存位置：',
@@ -113,6 +115,8 @@
             keyGroupMismatch: 'Unsupported key format: ',
             retrying: 'Retry ',
             noMap: 'Missing fMP4 init segment',
+            cfBlocked: ' (blocked by Cloudflare or a challenge)',
+            corsHint: ' (response could not be read: CORS rejection, Cloudflare block or network failure)',
             streamLabel: 'Stream to disk',
             streamHint: 'Writes while downloading; long videos stay out of memory',
             pickFailed: 'Cannot choose a save location: ',
@@ -634,27 +638,105 @@
         return !!error && (error.name === 'AbortError' || error.message === '__cancelled__');
     }
 
+    function originOf(url) {
+        try {
+            return new URL(url, location.href).origin;
+        } catch (e) {
+            return '';
+        }
+    }
+
+    function isCrossOrigin(url) {
+        return originOf(url) !== location.origin;
+    }
+
+    // 每个源记住跨域请求用哪种凭据模式。
+    // 默认与页面播放器、普通 XHR 一致（跨域不带 Cookie）；只有带凭据才能访问时才改用 include。
+    // 强制 include 会让 Access-Control-Allow-Origin: * 的 CDN 直接 CORS 失败。
+    var credentialModes = {};
+
+    function credentialsFor(url) {
+        return credentialModes[originOf(url)] === 'include' ? 'include' : 'same-origin';
+    }
+
+    function fetchWithCredentials(url, init) {
+        var opts = init || {};
+        var first = credentialsFor(url);
+        var crossOrigin = isCrossOrigin(url);
+        var origin = originOf(url);
+
+        function run(credentials) {
+            var merged = {};
+            for (var key in opts) merged[key] = opts[key];
+            merged.credentials = credentials;
+            merged.__m3u8Internal = true;
+            return fetch(url, merged);
+        }
+
+        function canRetryWithInclude(problem) {
+            return first === 'same-origin' && crossOrigin && credentialModes[origin] !== 'rejected'
+                && (problem === 0 || problem === 401 || problem === 403);
+        }
+
+        return run(first).then(function (res) {
+            if (res.ok || !canRetryWithInclude(res.status)) return res;
+            return run('include').then(function (retry) {
+                credentialModes[origin] = retry.ok ? 'include' : 'rejected';
+                return retry;
+            }, function (retryError) {
+                if (isAbortError(retryError)) throw retryError;
+                credentialModes[origin] = 'rejected';
+                return res;
+            });
+        }, function (error) {
+            if (isAbortError(error) || !canRetryWithInclude(0)) throw error;
+            return run('include').then(function (retry) {
+                credentialModes[origin] = retry.ok ? 'include' : 'rejected';
+                return retry;
+            }, function (retryError) {
+                if (isAbortError(retryError)) throw retryError;
+                credentialModes[origin] = 'rejected';
+                throw error;
+            });
+        });
+    }
+
+    function looksLikeCloudflareChallenge(response) {
+        try {
+            if (response.headers && response.headers.get('cf-mitigated')) return true;
+            var type = String((response.headers && response.headers.get('content-type')) || '').toLowerCase();
+            return (response.status === 403 || response.status === 503) && type.indexOf('text/html') !== -1;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function httpStatusError(response, url) {
+        var error = new Error('HTTP ' + response.status + ' ' + shortUrl(url)
+            + (looksLikeCloudflareChallenge(response) ? TEXT.cfBlocked : ''));
+        error.status = response.status;
+        return error;
+    }
+
+    function describeError(error) {
+        if (!error) return String(error);
+        if (error.status) return error.message || String(error);
+        if (error.name === 'TypeError') return (error.message || 'Failed to fetch') + TEXT.corsHint;
+        return error.message || String(error);
+    }
+
     function requestBytes(url, options) {
         var opts = options || {};
         var signal = opts.signal;
         if (signal && signal.aborted) return Promise.reject(abortError());
-        var headers = {};
+        var init = { signal: signal };
         var range = opts.byteRange;
         if (range && range.length > 0) {
             var start = range.offset || 0;
-            headers.Range = 'bytes=' + start + '-' + (start + range.length - 1);
+            init.headers = { Range: 'bytes=' + start + '-' + (start + range.length - 1) };
         }
-        return fetch(url, {
-            credentials: 'include',
-            headers: headers,
-            signal: signal,
-            __m3u8Internal: true
-        }).then(function (res) {
-            if (!res.ok) {
-                var error = new Error('HTTP ' + res.status + ' ' + shortUrl(url));
-                error.status = res.status;
-                throw error;
-            }
+        return fetchWithCredentials(url, init).then(function (res) {
+            if (!res.ok) throw httpStatusError(res, url);
             return res.arrayBuffer().then(function (buffer) {
                 var bytes = new Uint8Array(buffer);
                 // 服务器忽略 Range 时返回整个文件，这里按需切片。
@@ -1647,7 +1729,7 @@
         setNote(TEXT.directNote);
         setStatus(TEXT.probing);
         try {
-            var response = await fetch(url, { method: 'HEAD', credentials: 'include', signal: controller.signal });
+            var response = await fetchWithCredentials(url, { method: 'HEAD', signal: controller.signal });
             if (controller.signal.aborted) return;
             if (response.ok) {
                 var total = Number(response.headers.get('content-length')) || 0;
@@ -1656,14 +1738,12 @@
             }
             // HEAD 被拒（很多 CDN 返回 405）不代表不能下载，只显示类型
             if (response.status !== 405 && response.status !== 403) {
-                var error = new Error('HTTP ' + response.status + ' ' + shortUrl(url));
-                error.status = response.status;
-                throw error;
+                throw httpStatusError(response, url);
             }
             setStatus(TEXT.directProbe);
         } catch (error) {
             if (isAbortError(error)) return;
-            setStatus(TEXT.probeFailed + (error && error.message ? error.message : error), true);
+            setStatus(TEXT.probeFailed + describeError(error), true);
             throw error;
         }
     }
@@ -1684,7 +1764,7 @@
                 } catch (error) {
                     if (isAbortError(error)) return;
                     state.probedUrl = '';
-                    setStatus(TEXT.probeFailed + (error && error.message ? error.message : error), true);
+                    setStatus(TEXT.probeFailed + describeError(error), true);
                 }
                 return;
             }
@@ -1720,7 +1800,7 @@
         } catch (error) {
             if (isAbortError(error)) return;
             state.probedUrl = '';
-            setStatus(TEXT.probeFailed + (error && error.message ? error.message : error), true);
+            setStatus(TEXT.probeFailed + describeError(error), true);
         }
     }
 
@@ -1744,7 +1824,7 @@
             renderPlaylistSummary(media);
         } catch (error) {
             if (isAbortError(error)) return;
-            setStatus(TEXT.probeFailed + (error && error.message ? error.message : error), true);
+            setStatus(TEXT.probeFailed + describeError(error), true);
         }
     }
 
@@ -1852,12 +1932,8 @@
                 savedFileName = writer.fileName || fileName;
             }
 
-            var response = await fetch(url, { credentials: 'include', signal: controller.signal, __m3u8Internal: true });
-            if (!response.ok) {
-                var httpError = new Error('HTTP ' + response.status + ' ' + shortUrl(url));
-                httpError.status = response.status;
-                throw httpError;
-            }
+            var response = await fetchWithCredentials(url, { signal: controller.signal });
+            if (!response.ok) throw httpStatusError(response, url);
             var total = Number(response.headers.get('content-length')) || 0;
             var received = 0;
             var lastPaint = 0;
@@ -2089,7 +2165,8 @@
             } else if (isAbortError(error)) {
                 setStatus(TEXT.canceled);
             } else {
-                setStatus(TEXT.failed + (error && error.message ? error.message : error), true);
+                if (window.console && console.warn) console.warn('[M3U8] download failed:', error);
+                setStatus(TEXT.failed + describeError(error), true);
             }
         } finally {
             state.controller = null;

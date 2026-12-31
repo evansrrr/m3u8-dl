@@ -6507,7 +6507,7 @@ function buildCrossOriginInjectCode(options = {}) {
     if (inlineCode) return inlineCode;
 
     // 回退：库模式源码不可用时，按原来的方式从工具站加载 inject.js
-    const scriptUrl = new URL('inject.js?v=202612310001', base).href;
+    const scriptUrl = new URL('inject.js?v=202612310002', base).href;
     return '(function(){'
         + 'if(window.__m3u8InjectV2Loaded__){window.__m3u8InjectV2Show__&&window.__m3u8InjectV2Show__();return;}'
         + 'window.__M3U8_BASE__=' + JSON.stringify(base) + ';'
